@@ -69,7 +69,7 @@ struct Counters {
 struct Transfer {
     uint64_t id{};
     double timestamp{};
-    std::string port, description, payload;
+    std::string port, description;
     int bus{}, address{}, endpoint{}, status{};
     uint32_t length{}, captured{};
     bool input{}, complete{}, dfu{}, has_setup{};
@@ -78,13 +78,15 @@ struct Transfer {
     std::vector<uint8_t> bytes;
     std::array<uint8_t, 8> setup{};
 };
-struct Port {
+struct PortStats {
     Device device;
     Counters counters;
     std::map<int, Counters> endpoints;
-    std::deque<Transfer> transfers;
     std::string dfu_status;
     unsigned reconnects{};
+};
+struct Port : PortStats {
+    std::deque<Transfer> transfers;
 };
 class Model {
     struct Pending {
@@ -113,6 +115,9 @@ class Source {
   public:
     virtual ~Source() = default;
     virtual std::optional<Event> next() = 0;
+    // Called outside the display lock after next() drains the available batch.
+    virtual void wait(int timeout_ms, int batch_ms) = 0;
+    virtual bool topology_changed() { return false; }
     virtual uint32_t dropped() { return 0; }
     virtual bool finished() const { return false; }
     virtual std::string label() const = 0;

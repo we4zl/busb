@@ -1,4 +1,5 @@
 #include "core.hpp"
+#include "topology.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -7,9 +8,11 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iomanip>
+#include <poll.h>
 #include <sstream>
 #include <stdexcept>
 #include <sys/ioctl.h>
+#include <thread>
 #include <unistd.h>
 
 namespace busb {
@@ -24,11 +27,9 @@ std::string read_attr(const std::filesystem::path &path) {
     return s;
 }
 int number(const std::string &s, int base = 10) {
-    try {
-        return std::stoi(s, nullptr, base);
-    } catch (...) {
-        return -1;
-    }
+    int value{};
+    auto result = std::from_chars(s.data(), s.data() + s.size(), value, base);
+    return result.ec == std::errc{} ? value : -1;
 }
 unsigned word(const std::array<uint8_t, 8> &s, int pos) { return s[pos] | (unsigned(s[pos + 1]) << 8); }
 template <class T> void bounded_push(std::deque<T> &q, T value, size_t limit) {
@@ -139,8 +140,13 @@ std::vector<Device> scan_devices(const std::filesystem::path &root) {
             d.hub = true;
         std::vector<std::string> classes, ifaces;
         bool rockusb = false;
+        // Only interface directories have bInterface* attributes. Most entries
+        // here are regular sysfs files, including the device attributes above.
+        const auto prefix = port + ":";
         for (const auto &iface : std::filesystem::directory_iterator(p, ec)) {
-            auto ip = iface.path();
+            const auto &ip = iface.path();
+            if (!ip.filename().native().starts_with(prefix))
+                continue;
             int cls = number(read_attr(ip / "bInterfaceClass"), 16);
             if (cls < 0)
                 continue;
@@ -216,15 +222,19 @@ std::string status_name(int status) {
     }
 }
 std::string hex_preview(const std::vector<uint8_t> &data, size_t limit) {
-    std::ostringstream s;
-    for (size_t i = 0; i < std::min(limit, data.size()); ++i) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string text;
+    size_t n = std::min(limit, data.size());
+    text.reserve(n * 3 + 4);
+    for (size_t i = 0; i < n; ++i) {
         if (i)
-            s << ' ';
-        s << std::hex << std::setw(2) << std::setfill('0') << unsigned(data[i]);
+            text += ' ';
+        text += digits[data[i] >> 4];
+        text += digits[data[i] & 15];
     }
     if (data.size() > limit)
-        s << " ...";
-    return s.str();
+        text += " ...";
+    return text;
 }
 std::string decode_setup(const Header &h, const Device *d, int forced) {
     if (h.transfer != 2 || h.type != 'S' || h.setup_flag != 0)
@@ -448,9 +458,8 @@ void Model::ingest(const Event &e) {
     t.id = e.h.id;
     t.timestamp = e.timestamp();
     t.port = key;
-    t.description = desc;
-    t.payload = hex_preview(payload);
-    t.bytes = payload;
+    t.description = std::move(desc);
+    t.bytes = std::move(payload);
     t.setup = setup;
     t.has_setup = has_setup;
     t.bus = e.h.bus;
@@ -491,6 +500,7 @@ struct Stats {
     uint32_t queued, dropped;
 };
 class Live : public Source {
+    TopologyWatch topology_;
     int fd_, bus_;
     std::vector<uint8_t> buffer_;
 
@@ -504,6 +514,20 @@ class Live : public Source {
                                      "--demo without capture access.");
     }
     ~Live() override { close(fd_); }
+    bool topology_changed() override { return topology_.changed(Clock::now()); }
+    void wait(int timeout_ms, int batch_ms) override {
+        // Preserve the short batching interval on busy buses. Once drained,
+        // let usbmon wake us for the next event instead of retrying GETX.
+        if (batch_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeout_ms, batch_ms)));
+            return;
+        }
+        pollfd device{fd_, POLLIN, 0};
+        if (poll(&device, 1, timeout_ms) < 0 && errno != EINTR)
+            throw std::runtime_error(std::string("usbmon poll: ") + std::strerror(errno));
+        if (device.revents & (POLLERR | POLLHUP | POLLNVAL))
+            throw std::runtime_error("usbmon capture device unavailable");
+    }
     std::optional<Event> next() override {
         Event e;
         GetArg arg{&e.h, buffer_.data(), buffer_.size()};
@@ -536,6 +560,12 @@ struct PacketHeader {
 };
 static_assert(sizeof(PcapHeader) == 24);
 static_assert(sizeof(PacketHeader) == 16);
+// Preserve the recorded timestamps, grouping dense bursts into short batches.
+void wait_timed(Clock::time_point start, double due, int timeout_ms, int batch_ms) {
+    double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+    double ms = std::max(double(batch_ms), (due - elapsed) * 1000.0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(int(std::min(double(timeout_ms), std::ceil(ms)))));
+}
 class Replay : public Source {
     std::ifstream file_;
     std::optional<Event> buffered_;
@@ -552,6 +582,12 @@ class Replay : public Source {
                                      "LINKTYPE_USB_LINUX_MMAPPED (220), as recorded by busb.");
     }
     bool finished() const override { return eof_; }
+    void wait(int timeout_ms, int batch_ms) override {
+        if (buffered_)
+            wait_timed(start_, buffered_->timestamp() - *first_, timeout_ms, batch_ms);
+        else if (eof_)
+            std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+    }
     std::string label() const override { return "REPLAY (original timing)"; }
     std::optional<Event> next() override {
         if (eof_)
@@ -592,13 +628,16 @@ class Demo : public Source {
     std::deque<Event> queue_;
 
   public:
+    void wait(int timeout_ms, int batch_ms) override {
+        wait_timed(start_, queue_.empty() ? next_ : queue_.front().timestamp(), timeout_ms, batch_ms);
+    }
     std::string label() const override { return "DEMO - synthetic mouse / disk / DFU"; }
     std::optional<Event> next() override {
         double now = std::chrono::duration<double>(Clock::now() - start_).count();
         if (!queue_.empty()) {
-            auto e = queue_.front();
-            if (e.timestamp() > now)
+            if (queue_.front().timestamp() > now)
                 return {};
+            auto e = std::move(queue_.front());
             queue_.pop_front();
             return e;
         }

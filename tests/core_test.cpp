@@ -1,4 +1,5 @@
 #include "core.hpp"
+#include "topology.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -363,6 +364,22 @@ void pcap_roundtrip_and_validation() {
     }
     CHECK(refused);
 }
+void topology_notifications() {
+    using namespace std::string_view_literals;
+    CHECK(TopologyWatch::is_usb("add@/devices/board\0ACTION=add\0SUBSYSTEM=usb\0DEVTYPE=usb_device\0"sv));
+    CHECK(TopologyWatch::is_usb("remove@/devices/board\0SUBSYSTEM=usb\0"sv));
+    CHECK(!TopologyWatch::is_usb("change@/devices/usb\0SUBSYSTEM=power_supply\0"sv));
+    CHECK(!TopologyWatch::is_usb("add@/devices/board\0SUBSYSTEM=usbmisc\0"sv));
+    CHECK(!TopologyWatch::is_usb("add@/devices/board\0SUBSYSTEM=usb"sv));
+    TopologyWatch watch;
+    CHECK(watch.changed(Clock::now() + std::chrono::seconds(31)));
+}
+void preview_formatting() {
+    CHECK(hex_preview({}).empty());
+    CHECK(hex_preview({0, 10, 255}) == "00 0a ff");
+    CHECK(hex_preview({0, 10, 255}, 2) == "00 0a ...");
+    CHECK(hex_preview({0}, 0) == " ...");
+}
 void iso_preview_skips_descriptors() {
     Model m;
     auto e = completion(submission(1, true));
@@ -372,7 +389,7 @@ void iso_preview_skips_descriptors() {
     e.data.push_back(0xab);
     e.h.captured = e.data.size();
     m.ingest(e);
-    CHECK(m.transfers.back().payload == "ab");
+    CHECK(hex_preview(m.transfers.back().bytes) == "ab");
 }
 void bulk_counters_exceed_four_gibibytes() {
     Model m;
@@ -400,11 +417,13 @@ int main() {
         correlation_and_retention();
         sysfs_discovery();
         pcap_roundtrip_and_validation();
+        preview_formatting();
+        topology_notifications();
         iso_preview_skips_descriptors();
         bulk_counters_exceed_four_gibibytes();
         recent_latency_and_last_error();
         mass_storage_command();
-        std::cout << "11 core scenarios passed\n";
+        std::cout << "13 core scenarios passed\n";
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
         return 1;

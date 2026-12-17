@@ -65,10 +65,36 @@ struct UiState {
     bool all{true}, dfu{}, errors{}, hex{true}, paused{}, help{}, detail{}, hide_idle{}, querying{};
     int type{-1}, direction{}, endpoint{-1}, interval_ms{500};
     size_t cursor{};
-    std::optional<Model> frozen;
+};
+// A displayed frame owns its data, but never the capture thread's pending
+// requests, expiry queue or per-port transfer logs. Reuse it while frozen.
+struct Frame {
+    std::map<std::string, PortStats> ports;
+    Counters total;
+    std::deque<Transfer> transfers;
+    std::string lifecycle;
+    uint64_t dropped{}, interval_dropped{}, unpaired{}, expired{};
+    size_t pending{};
+    bool eof{};
+
+    void update(const Model &source, bool finished) {
+        ports.clear();
+        for (const auto &[key, port] : source.ports)
+            ports.emplace(key, port);
+        total = source.total;
+        transfers = source.transfers;
+        lifecycle = source.lifecycle.empty() ? "" : source.lifecycle.back();
+        dropped = source.dropped;
+        interval_dropped = source.interval_dropped;
+        unpaired = source.unpaired;
+        expired = source.expired;
+        pending = source.pending();
+        eof = finished;
+    }
 };
 struct LogRow {
-    Transfer transfer;
+    // Valid until the next frame update, after rendering has finished.
+    const Transfer *transfer;
     uint32_t count{1};
 };
 const char *kind_names[] = {"ISO", "INTR", "CTRL", "BULK"};
@@ -237,19 +263,20 @@ std::string stamp_of(double timestamp, bool demo) {
         << '.' << std::setw(3) << (ms % 1000);
     return out.str();
 }
-bool consume(Source &source, Model &model, Recorder *recorder) {
+enum class Batch { Idle, Drained, Backlog };
+Batch consume(Source &source, Model &model, Recorder *recorder) {
     bool changed = false;
     auto until = Clock::now() + std::chrono::milliseconds(12);
     for (int i = 0; i < 4096 && Clock::now() < until; ++i) {
         auto event = source.next();
         if (!event)
-            break;
+            return changed ? Batch::Drained : Batch::Idle;
         if (recorder)
             recorder->write(*event);
         model.ingest(*event);
         changed = true;
     }
-    return changed;
+    return Batch::Backlog;
 }
 void topology(Model &model, const Options &o, bool initial = false) {
     if (!o.replay.empty())
@@ -264,7 +291,7 @@ struct Engine {
     Model &model;
     Recorder *recorder;
     const Options &options;
-    Clock::time_point start{Clock::now()}, sampled{start}, scanned{start};
+    Clock::time_point start{Clock::now()}, sampled{start};
     uint32_t kernel_drops{};
     bool eof{false};
     Engine(Source &s, Model &m, Recorder *r, const Options &o)
@@ -279,27 +306,41 @@ struct Engine {
         model.interval_dropped = delta;
         model.dropped += delta;
     }
-    void tick() {
+    Batch tick() {
         auto now = Clock::now();
-        if (std::chrono::duration<double>(now - scanned).count() >= 0.5) {
-            topology(model, options);
-            scanned = now;
-        }
-        consume(source, model, recorder);
         double seconds = std::chrono::duration<double>(now - sampled).count();
+        if (seconds >= 0.5 && source.topology_changed())
+            topology(model, options);
+        auto batch = consume(source, model, recorder);
         if (seconds >= 0.5) {
             model.sample(seconds);
             note_drops();
             sampled = now;
         }
         eof = source.finished();
+        return batch;
+    }
+    int timeout_ms(Clock::time_point wake) const {
+        auto now = Clock::now();
+        double ms = std::chrono::duration<double, std::milli>(wake - now).count();
+        if (options.duration > 0)
+            ms = std::min(ms, (options.duration - std::chrono::duration<double>(now - start).count()) * 1000);
+        return int(std::clamp(std::ceil(ms), 0.0, 250.0));
+    }
+    void wait(Batch batch) {
+        if (batch == Batch::Backlog || done())
+            return;
+        int ms = timeout_ms(sampled + std::chrono::milliseconds(500));
+        int batch_ms = options.headless ? 5 : 2;
+        if (ms > 0)
+            source.wait(ms, batch == Batch::Drained ? batch_ms : 0);
     }
     bool done() const {
         return stopped.load() || (options.duration > 0 && std::chrono::duration<double>(Clock::now() - start)
                                                                 .count() >= options.duration);
     }
 };
-bool recent(const Port &port) {
+bool recent(const PortStats &port) {
     auto hot = [](const std::deque<double> &history) {
         size_t n = std::min<size_t>(6, history.size());
         for (size_t i = history.size() - n; i < history.size(); ++i)
@@ -314,7 +355,7 @@ std::string kind_label(int type) { return type >= 0 && type < 4 ? kind_names[typ
 bool query_in(const std::string &hay, const std::string &query) {
     return query.empty() || lower_copy(hay).find(query) != std::string::npos;
 }
-std::vector<std::string> ranked_ports(const Model &model, const UiState &ui) {
+std::vector<std::string> ranked_ports(const Frame &model, const UiState &ui) {
     std::string query = lower_copy(ui.query);
     std::vector<std::string> keys;
     for (const auto &[key, port] : model.ports) {
@@ -341,7 +382,7 @@ std::vector<std::string> ranked_ports(const Model &model, const UiState &ui) {
     });
     return keys;
 }
-bool transfer_match(const Transfer &t, const Model &model, const UiState &ui) {
+bool transfer_match(const Transfer &t, const Frame &model, const UiState &ui) {
     if (!ui.all && t.port != ui.selected)
         return false;
     if (ui.dfu && !t.dfu)
@@ -362,7 +403,7 @@ bool transfer_match(const Transfer &t, const Model &model, const UiState &ui) {
         if (it != model.ports.end())
             name = it->second.device.name + " " + it->second.device.vendor + ":" + it->second.device.product +
                    " " + it->second.device.class_summary;
-        if (!query_in(t.port + " " + name + " " + t.description + " " + t.kind + " " + t.payload + " ep" +
+        if (!query_in(t.port + " " + name + " " + t.description + " " + t.kind + " " + hex_preview(t.bytes) + " ep" +
                           std::to_string(t.endpoint) + " " + status_name(t.status),
                       lower_copy(ui.query)))
             return false;
@@ -377,7 +418,7 @@ bool mergeable(const Transfer &a, const Transfer &b) {
     return a.port == b.port && a.endpoint == b.endpoint && a.input == b.input && a.length == b.length &&
            a.status == b.status && a.kind == b.kind && a.description == b.description;
 }
-std::vector<LogRow> coalesce(const Model &model, const UiState &ui) {
+std::vector<LogRow> coalesce(const Frame &model, const UiState &ui) {
     std::vector<LogRow> rows;
     std::set<std::pair<int, uint64_t>> completed;
     for (auto it = model.transfers.rbegin(); it != model.transfers.rend(); ++it) {
@@ -391,11 +432,11 @@ std::vector<LogRow> coalesce(const Model &model, const UiState &ui) {
         // because those rows are never mergeable with the one above them.
         if (!transfer_match(t, model, ui))
             continue;
-        if (!rows.empty() && mergeable(rows.back().transfer, t)) {
+        if (!rows.empty() && mergeable(*rows.back().transfer, t)) {
             ++rows.back().count;
             continue;
         }
-        rows.push_back({t, 1});
+        rows.push_back({&t, 1});
     }
     return rows;
 }
@@ -633,7 +674,7 @@ void draw_traffic(int y, int x, int h, int w, const Counters &counters, const De
         put(row, sx, latency, 7, sw);
     }
 }
-void draw_ports(int y, int x, int h, int w, const Model &model, const std::vector<std::string> &keys,
+void draw_ports(int y, int x, int h, int w, const Frame &model, const std::vector<std::string> &keys,
                 const std::string &selected) {
     if (h < 3 || w < 20)
         return;
@@ -729,7 +770,7 @@ void draw_ports(int y, int x, int h, int w, const Model &model, const std::vecto
                 " ",
             7, w - 6);
 }
-void draw_device(int y, int x, int h, int w, const Port *port, const std::string &selected) {
+void draw_device(int y, int x, int h, int w, const PortStats *port, const std::string &selected) {
     if (h < 3 || w < 16)
         return;
     box(y, x, h, w, "device · " + (selected.empty() ? "none" : selected));
@@ -838,7 +879,7 @@ void draw_log(int y, int x, int h, int w, const std::vector<LogRow> &rows, const
         put(line, x + 3, "Waiting for USB transfers…", 7, w - 6);
     for (size_t i = begin; i < rows.size() && line < max_line; ++i, ++line) {
         const auto &row = rows[i];
-        const auto &t = row.transfer;
+        const auto &t = *row.transfer;
         bool chosen = selectable && i == ui.cursor;
         auto color_of = [&](int color) { return chosen ? 6 : color; };
         if (chosen)
@@ -857,8 +898,8 @@ void draw_log(int y, int x, int h, int w, const std::vector<LogRow> &rows, const
         put(line, latency_x, t.latency_ms < 0 ? "—" : fixed(t.latency_ms) + "ms", color_of(7), compact ? 8 : 9);
         if (detail_x < x + w - 4) {
             std::string detail = t.description;
-            if (ui.hex && !t.payload.empty())
-                detail += (detail.empty() ? "" : "  │  ") + t.payload;
+            if (ui.hex && !t.bytes.empty())
+                detail += (detail.empty() ? "" : "  │  ") + hex_preview(t.bytes);
             put(line, detail_x, detail, color_of(t.dfu ? 5 : 7), x + w - detail_x - 2);
         }
     }
@@ -871,7 +912,7 @@ void draw_detail(int y, int x, int h, int w, const LogRow *row, bool demo) {
         put(y + 1, x + 2, "No transfer in the current filter.", 7, w - 4);
         return;
     }
-    const auto &t = row->transfer;
+    const auto &t = *row->transfer;
     int left = x + 2, room = w - 4, row_y = y + 1, limit = y + h - 2;
     auto line = [&](const std::string &text, int color, bool bold = false) {
         if (row_y <= limit)
@@ -945,7 +986,7 @@ void draw_help(int height, int width) {
     for (size_t i = 0; i < lines.size(); ++i)
         put(box_y + 1 + int(i), box_x + 2, lines[i], 0, box_w - 4);
 }
-void render(const Model &model, bool eof, const Options &o, UiState &ui) {
+void render(const Frame &model, bool eof, const Options &o, UiState &ui) {
     erase();
     int height, width;
     getmaxyx(stdscr, height, width);
@@ -959,7 +1000,7 @@ void render(const Model &model, bool eof, const Options &o, UiState &ui) {
     auto keys = ranked_ports(model, ui);
     if (ui.selected.empty() && !keys.empty())
         ui.selected = keys.front();
-    auto rows = coalesce(model, ui);
+    auto rows = ui.layout == Layout::Device ? std::vector<LogRow>{} : coalesce(model, ui);
     if (!rows.empty() && ui.cursor >= rows.size())
         ui.cursor = rows.size() - 1;
     if (rows.empty())
@@ -972,7 +1013,7 @@ void render(const Model &model, bool eof, const Options &o, UiState &ui) {
             ++active;
     }
     auto port_it = model.ports.find(ui.selected);
-    const Port *port = port_it == model.ports.end() ? nullptr : &port_it->second;
+    const PortStats *port = port_it == model.ports.end() ? nullptr : &port_it->second;
     bool one = !ui.all && port;
     const Counters &scope_counters = one ? port->counters : model.total;
     std::string scope = ui.all ? "all ports" : ui.selected.empty() ? "waiting" : ui.selected;
@@ -989,12 +1030,12 @@ void render(const Model &model, bool eof, const Options &o, UiState &ui) {
             log_h -= std::min(need, std::max(0, log_h - 6));
             ports_h = usable - log_h - graph_h;
         }
-        draw_traffic(1, 0, graph_h, width, scope_counters, one ? &port->device : nullptr, scope, model.pending());
+        draw_traffic(1, 0, graph_h, width, scope_counters, one ? &port->device : nullptr, scope, model.pending);
         draw_ports(1 + graph_h, 0, ports_h, width, model, keys, ui.selected);
         std::vector<LogRow> interesting;
         for (const auto &row : rows)
-            if (row.transfer.status < 0 || row.transfer.dfu || row.transfer.kind == "CTRL" ||
-                row.transfer.kind == "BULK")
+            if (row.transfer->status < 0 || row.transfer->dfu || row.transfer->kind == "CTRL" ||
+                row.transfer->kind == "BULK")
                 interesting.push_back(row);
         if (interesting.empty())
             interesting = rows;
@@ -1007,7 +1048,7 @@ void render(const Model &model, bool eof, const Options &o, UiState &ui) {
         const Device *shown = port ? &port->device : nullptr;
         const Counters &device_counters = port ? port->counters : model.total;
         std::string device_scope = port ? ui.selected : scope;
-        draw_traffic(1, 0, graph_h, width, device_counters, shown, device_scope, model.pending());
+        draw_traffic(1, 0, graph_h, width, device_counters, shown, device_scope, model.pending);
         int split = std::clamp(width * 2 / 5, 32, 56);
         draw_ports(1 + graph_h, 0, lower, split, model, keys, ui.selected);
         draw_device(1 + graph_h, split, lower, width - split, port, ui.selected);
@@ -1028,7 +1069,7 @@ void render(const Model &model, bool eof, const Options &o, UiState &ui) {
     put(height - 2, 2,
         std::to_string(connected) + " connected · " + std::to_string(active) + " active  │  " + drops +
             "  unpaired " + std::to_string(model.unpaired) + "  expired " + std::to_string(model.expired) +
-            (model.lifecycle.empty() ? "" : "  │  " + model.lifecycle.back()),
+            (model.lifecycle.empty() ? "" : "  │  " + model.lifecycle),
         model.dropped ? 4 : 7, width - 4);
     std::string hint = ui.querying || !ui.query.empty()
                            ? "/" + ui.query + (ui.querying ? "_" : "")
@@ -1055,11 +1096,12 @@ void run_ui(Source &source, Model &model, Recorder *recorder, const Options &opt
     std::thread worker([&] {
         try {
             while (!engine.done()) {
+                Batch batch;
                 {
                     std::lock_guard lock(mu);
-                    engine.tick();
+                    batch = engine.tick();
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                engine.wait(batch);
             }
         } catch (...) {
             std::lock_guard lock(mu);
@@ -1075,46 +1117,35 @@ void run_ui(Source &source, Model &model, Recorder *recorder, const Options &opt
                 thread.join();
         }
     } join{worker};
-    auto drawn = Clock::now() - std::chrono::seconds(1);
+    Frame frame;
+    auto next_draw = Clock::now();
+    bool redraw = true;
     while (!stopped.load() && !engine.done()) {
-        Model snap;
-        bool eof = false;
-        {
-            std::lock_guard lock(mu);
-            if (error)
-                break;
-            snap = ui.paused && ui.frozen ? *ui.frozen : model;
-            eof = engine.eof;
-        }
-        bool redraw = false;
-        for (int key = getch(); key != ERR; key = getch()) {
-            redraw = true;
-            bool pausing = key == ' ';
-            bool was_paused = ui.paused;
-            if (handle_key(key, ui, ranked_ports(snap, ui))) {
-                stopped.store(1);
-                break;
-            }
-            if (pausing && ui.paused && !was_paused)
-                ui.frozen = snap;
-            else if (pausing && !ui.paused)
-                ui.frozen.reset();
-        }
-        if (stopped.load())
-            break;
         auto now = Clock::now();
-        if (redraw || now - drawn >= std::chrono::milliseconds(ui.interval_ms)) {
+        if (redraw || (!ui.paused && now >= next_draw)) {
             if (!ui.paused) {
                 std::lock_guard lock(mu);
                 if (error)
                     break;
-                snap = model;
-                eof = engine.eof;
+                frame.update(model, engine.eof);
             }
-            render(snap, eof, options, ui);
-            drawn = now;
+            render(frame, frame.eof, options, ui);
+            next_draw = now + std::chrono::milliseconds(ui.interval_ms);
+            redraw = false;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+        // Wait for input or the next frame. Bound signal/error latency even
+        // on a slow SSH display. Never take the capture lock just to check keys.
+        auto wake = ui.paused ? Clock::now() + std::chrono::milliseconds(250) : next_draw;
+        wtimeout(stdscr, engine.timeout_ms(wake));
+        for (int key = getch(); key != ERR; key = getch()) {
+            wtimeout(stdscr, 0);
+            redraw = true;
+            if (handle_key(key, ui, ranked_ports(frame, ui))) {
+                stopped.store(1);
+                break;
+            }
+        }
     }
     stopped.store(1);
     join.thread.join();
@@ -1130,8 +1161,9 @@ void run_headless(Source &source, Model &model, Recorder *recorder, const Option
     Signals signals;
     Engine engine(source, model, recorder, options);
     while (!engine.done() && !source.finished()) {
-        engine.tick();
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        auto batch = engine.tick();
+        if (!source.finished())
+            engine.wait(batch);
     }
     engine.note_drops();
     std::cout << source.label() << '\n';

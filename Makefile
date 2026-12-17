@@ -5,16 +5,18 @@ CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic
 LDLIBS += $(shell pkg-config --libs ncursesw)
 PREFIX ?= $(HOME)/.local
 
-.PHONY: all test clean install
+.PHONY: all test test-ui clean install
 all: build/busb
 build:
 	mkdir -p $@
-build/busb: src/main.cpp src/core.cpp src/ui.cpp src/core.hpp | build
+build/busb: src/main.cpp src/core.cpp src/ui.cpp src/core.hpp src/topology.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/main.cpp src/core.cpp src/ui.cpp -o $@ $(LDFLAGS) $(LDLIBS)
-build/test-core: tests/core_test.cpp src/core.cpp src/core.hpp | build
+build/test-core: tests/core_test.cpp src/core.cpp src/core.hpp src/topology.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/core_test.cpp src/core.cpp -o $@ $(LDFLAGS)
 test: build/test-core
 	./build/test-core
+test-ui: build/busb
+	python3 -B tests/ui_test.py
 install: build/busb
 	install -Dm755 build/busb $(DESTDIR)$(PREFIX)/bin/busb
 clean:

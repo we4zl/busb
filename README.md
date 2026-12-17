@@ -19,10 +19,10 @@ Select a physical port path to follow a board through disconnects and USB addres
 ## Obtain, build, and install
 
 busb currently supports **Linux**. Download the source from
-[bprendie/busb](https://github.com/bprendie/busb), or clone it with Git:
+[we4zl/busb](https://github.com/we4zl/busb), or clone it with Git:
 
 ```sh
-git clone https://github.com/bprendie/busb.git
+git clone https://github.com/we4zl/busb.git
 cd busb
 ```
 
@@ -52,6 +52,10 @@ To build and check manually, run `make -j"$(nproc)"` and `make test`, then
 To try it without installing, replace `busb` with
 `./build/busb` in the examples below. For a user-local installation, use `make install`
 and make sure `~/.local/bin` is on your PATH.
+
+For a terminal regression test, run `make test-ui` with Python 3.11 or newer. It uses
+synthetic traffic and a temporary terminal to check layout changes, freeze, search and
+byte-for-byte recording replay. It runs without root or access to USB hardware.
 
 ## Run
 
@@ -117,7 +121,10 @@ bytes per second. The port list is ranked by current throughput. Hubs are dimmed
 The UI needs at least 80×24 cells, adapts on resize, and uses more room in taller terminals.
 Rates sample every 500 ms; graphs keep 90 seconds and fit that window to the panel.
 The frame redraws every 500 ms locally and every 1 s when `SSH_CONNECTION` is set; `+` and `-`
-change it. Capture runs on its own thread, so a slow terminal does not stall usbmon reads.
+change it. The dashboard waits for keys between frames. Space keeps the last frame available
+for browsing while capture and recording continue on their own thread. Hex previews are
+formatted when displayed or searched. On a quiet bus the capture thread waits for USB
+activity between sample deadlines.
 The log retains 2000 events and collapses repeated successful bulk, interrupt, and isochronous
 rows that share port, endpoint, direction, length, status, and description. Control transfers
 and errors stay expanded. Each port retains 128 events, and outstanding request correlation is
@@ -163,9 +170,11 @@ requests on unrelated interfaces are not automatically labeled DFU.
 
 The selection follows a **Linux sysfs physical port path**, not a USB address or serial number.
 Counters remain attached to that port even if a different device is plugged into it. USB2/USB3
-companion buses can use different paths. Topology is sampled every 500 ms; resets shorter than
-that may escape lifecycle detection. Transfers seen before a new device is discovered appear
-under `busN:ADDRESS`; root-hub traffic also appears under these unresolved rows.
+companion buses can use different paths. At each 500 ms sample, busb checks for USB kernel
+notifications and rescans sysfs when devices change. A scan every 30 seconds catches missed
+events. If kernel notifications are unavailable, busb scans every 500 ms. A reset shorter
+than one sample can escape lifecycle detection. Transfers seen before discovery and root-hub
+traffic appear under `busN:ADDRESS`.
 
 ## Saved captures
 
