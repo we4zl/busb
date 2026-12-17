@@ -37,7 +37,7 @@ template <class T> void bounded_push(std::deque<T> &q, T value, size_t limit) {
     if (q.size() > limit)
         q.pop_front();
 }
-void count(Counters &c, const Event &e, double latency) {
+void count(Counters &c, const EventView &e, double latency) {
     ++c.transfers;
     if (e.h.status < 0) {
         ++c.errors;
@@ -103,11 +103,14 @@ void add_unique(std::vector<std::string> &names, const std::string &name) {
         names.push_back(name);
 }
 const char *kinds[] = {"ISO", "INTR", "CTRL", "BULK"};
-std::vector<uint8_t> preview_bytes(const Event &e) {
+Preview preview_bytes(const EventView &e) {
     // Keep only the visible preview, without retaining a full snaplen buffer per pending URB.
     auto offset = e.h.transfer == 0 ? std::min<uint64_t>(e.data.size(), uint64_t(e.h.descriptors) * 16) : 0;
-    auto end = std::min<uint64_t>(e.data.size(), offset + 32);
-    return {e.data.begin() + offset, e.data.begin() + end};
+    Preview preview;
+    preview.length = std::min(preview.data.size(), e.data.size() - size_t(offset));
+    if (preview.length)
+        std::copy_n(e.data.begin() + offset, preview.length, preview.data.begin());
+    return preview;
 }
 } // namespace
 
@@ -221,7 +224,7 @@ std::string status_name(int status) {
         return std::to_string(status);
     }
 }
-std::string hex_preview(const std::vector<uint8_t> &data, size_t limit) {
+std::string hex_preview(std::span<const uint8_t> data, size_t limit) {
     constexpr char digits[] = "0123456789abcdef";
     std::string text;
     size_t n = std::min(limit, data.size());
@@ -272,7 +275,7 @@ std::string decode_setup(const Header &h, const Device *d, int forced) {
     }
     return out.str();
 }
-std::string decode_dfu_status(const std::vector<uint8_t> &data) {
+std::string decode_dfu_status(std::span<const uint8_t> data) {
     static const char *states[] = {"appIDLE",          "appDETACH",   "dfuIDLE",
                                    "dfuDNLOAD-SYNC",   "dfuDNBUSY",   "dfuDNLOAD-IDLE",
                                    "dfuMANIFEST-SYNC", "dfuMANIFEST", "dfuMANIFEST-WAIT-RESET",
@@ -288,7 +291,7 @@ std::string decode_dfu_status(const std::vector<uint8_t> &data) {
     std::string error = data[0] < 16 ? errors[data[0]] : "status=" + std::to_string(data[0]);
     return state + " " + error + " poll=" + std::to_string(poll) + "ms";
 }
-std::string decode_bot(const std::vector<uint8_t> &data) {
+std::string decode_bot(std::span<const uint8_t> data) {
     if (data.size() < 31)
         return {};
     uint32_t signature = uint32_t(data[0]) | (uint32_t(data[1]) << 8) | (uint32_t(data[2]) << 16) |
@@ -368,7 +371,7 @@ void Model::devices(const std::vector<Device> &snapshot, bool initial) {
         if (it == ports.end()) {
             Port p;
             p.device = d;
-            ports.emplace(key, std::move(p));
+            it = ports.emplace(key, std::move(p)).first;
             if (!initial)
                 bounded_push(lifecycle, "CONNECT " + key + " " + d.vendor + ":" + d.product + " " + d.name,
                              100);
@@ -385,81 +388,87 @@ void Model::devices(const std::vector<Device> &snapshot, bool initial) {
             }
             p.device = d;
         }
-        addresses_[{d.bus, d.address}] = key;
+        addresses_[{d.bus, d.address}] = &it->second;
     }
 }
-void Model::ingest(const Event &e) {
+Port &Model::resolve(const Header &h) {
+    auto address = std::make_pair(int(h.bus), int(h.device));
+    if (auto it = addresses_.find(address); it != addresses_.end())
+        return *it->second;
+    auto key = "bus" + std::to_string(h.bus) + ":" + std::to_string(h.device);
+    auto [it, inserted] = ports.try_emplace(key);
+    if (inserted) {
+        auto &device = it->second.device;
+        device.port = key;
+        device.bus = h.bus;
+        device.address = h.device;
+        device.name = "Unresolved / root hub";
+        device.connected = false;
+    }
+    addresses_.emplace(address, &it->second);
+    return it->second;
+}
+void Model::ingest(const EventView &e) {
     if (e.h.type != 'S' && e.h.type != 'C' && e.h.type != 'E')
         return;
-    auto id = std::make_pair(int(e.h.bus), e.h.id);
-    auto address = addresses_.find({e.h.bus, e.h.device});
-    std::string key = address != addresses_.end()
-                          ? address->second
-                          : "bus" + std::to_string(e.h.bus) + ":" + std::to_string(e.h.device);
-    // Bounded correlation state, including requests that never produce a callback.
-    while (!pending_order_.empty() &&
-           (pending_order_.size() >= 65536 || e.timestamp() - pending_order_.front().second > 60)) {
-        auto [old_id, time] = pending_order_.front();
-        pending_order_.pop_front();
-        auto old = pending_.find(old_id);
-        if (old != pending_.end() && old->second.event.timestamp() == time) {
-            pending_.erase(old);
-            ++expired;
-        }
+    const Request id{e.h.bus, e.h.id};
+    const double now = e.timestamp();
+    // Only live requests count toward the limit. A busy endpoint must not
+    // expire a slow firmware command just by completing many short requests.
+    while (!expiry_.empty() && now - expiry_.front().second > 60) {
+        pending_.erase(expiry_.front().first);
+        expiry_.pop_front();
+        ++expired;
     }
     auto found = pending_.find(id);
-    if (e.h.type != 'S' && found != pending_.end())
-        key = found->second.port;
-    auto [port_it, inserted] = ports.try_emplace(key);
-    auto &port = port_it->second;
-    if (inserted) {
-        port.device.port = key;
-        port.device.bus = e.h.bus;
-        port.device.address = e.h.device;
-        port.device.name = "Unresolved / root hub";
-        port.device.connected = false;
-    }
+    bool submission = e.h.type == 'S';
+    const bool matched = !submission && found != pending_.end();
+    auto &port = matched ? *found->second.port : resolve(e.h);
     std::string desc = decode_setup(e.h, &port.device, forced_interface);
     double latency = -1;
-    std::vector<uint8_t> payload = preview_bytes(e);
-    if (desc.empty() && e.h.transfer == 3)
-        desc = decode_bot(payload);
+    auto payload = preview_bytes(e);
+    if (!matched && desc.empty() && e.h.transfer == 3)
+        desc = decode_bot(payload.bytes());
     bool dfu = desc.starts_with("DFU_");
     std::array<uint8_t, 8> setup = e.h.setup;
     bool has_setup = e.h.transfer == 2 && e.h.setup_flag == 0;
-    if (e.h.type == 'S') {
-        // Keep only enough OUT bytes for the preview; capture recording retains the chosen snaplen.
-        Event saved;
-        saved.h = e.h;
-        saved.data = payload;
-        pending_[id] = {std::move(saved), key, desc, dfu};
-        pending_order_.push_back({id, e.timestamp()});
+    if (submission) {
+        if (found != pending_.end())
+            expiry_.erase(found->second.expiry);
+        else if (expiry_.size() >= 65536) {
+            pending_.erase(expiry_.front().first);
+            expiry_.pop_front();
+            ++expired;
+        }
+        auto expiry = expiry_.emplace(expiry_.end(), id, now);
+        pending_.insert_or_assign(id, Pending{e.h, payload, &port, desc, dfu, expiry});
     } else if (found != pending_.end()) {
-        const auto &p = found->second;
-        desc = p.description;
+        auto &p = found->second;
+        desc = std::move(p.description);
         dfu = p.dfu;
-        setup = p.event.h.setup;
-        has_setup = p.event.h.transfer == 2 && p.event.h.setup_flag == 0;
-        latency = std::max(0.0, (e.timestamp() - p.event.timestamp()) * 1000);
-        if (!e.input() && payload.empty())
-            payload = p.event.data;
+        setup = p.header.setup;
+        has_setup = p.header.transfer == 2 && p.header.setup_flag == 0;
+        latency = std::max(0.0, (now - p.header.timestamp()) * 1000);
+        if (!e.input() && !payload.length)
+            payload = p.preview;
         if (desc.empty() && e.h.transfer == 3)
-            desc = decode_bot(payload);
-        if (dfu && e.h.status == 0 && p.event.h.setup[1] == 3) {
+            desc = decode_bot(payload.bytes());
+        if (dfu && e.h.status == 0 && p.header.setup[1] == 3) {
             port.dfu_status = decode_dfu_status(e.data);
             desc += " -> " + port.dfu_status;
         }
-        if (dfu && e.h.status == 0 && p.event.h.setup[1] == 5 && !e.data.empty())
+        if (dfu && e.h.status == 0 && p.header.setup[1] == 5 && !e.data.empty())
             desc += " -> state=" + std::to_string(e.data[0]);
+        expiry_.erase(p.expiry);
         pending_.erase(found);
     } else
         ++unpaired;
-    Transfer t;
+    auto &t = transfers.append();
     t.id = e.h.id;
-    t.timestamp = e.timestamp();
-    t.port = key;
+    t.timestamp = now;
+    t.port = port.device.port;
     t.description = std::move(desc);
-    t.bytes = std::move(payload);
+    t.preview = payload;
     t.setup = setup;
     t.has_setup = has_setup;
     t.bus = e.h.bus;
@@ -478,8 +487,7 @@ void Model::ingest(const Event &e) {
         count(port.counters, e, latency);
         count(port.endpoints[e.h.endpoint], e, latency);
     }
-    bounded_push(transfers, t, 2000);
-    bounded_push(port.transfers, std::move(t), 128);
+    port.transfers.append() = t;
 }
 void Model::sample(double seconds) {
     total.sample(seconds);
@@ -528,8 +536,8 @@ class Live : public Source {
         if (device.revents & (POLLERR | POLLHUP | POLLNVAL))
             throw std::runtime_error("usbmon capture device unavailable");
     }
-    std::optional<Event> next() override {
-        Event e;
+    std::optional<EventView> next() override {
+        EventView e;
         GetArg arg{&e.h, buffer_.data(), buffer_.size()};
         if (ioctl(fd_, _IOW(0x92, 10, GetArg), &arg) < 0) {
             if (errno == EAGAIN || errno == EINTR)
@@ -537,7 +545,7 @@ class Live : public Source {
             throw std::runtime_error(std::string("usbmon GETX: ") + std::strerror(errno));
         }
         size_t n = std::min<size_t>(e.h.captured, buffer_.size());
-        e.data.assign(buffer_.begin(), buffer_.begin() + n);
+        e.data = std::span(buffer_).first(n);
         return e;
     }
     uint32_t dropped() override {
@@ -568,7 +576,8 @@ void wait_timed(Clock::time_point start, double due, int timeout_ms, int batch_m
 }
 class Replay : public Source {
     std::ifstream file_;
-    std::optional<Event> buffered_;
+    Event buffered_;
+    bool ready_{};
     std::optional<double> first_;
     Clock::time_point start_{Clock::now()};
     bool eof_{};
@@ -583,16 +592,16 @@ class Replay : public Source {
     }
     bool finished() const override { return eof_; }
     void wait(int timeout_ms, int batch_ms) override {
-        if (buffered_)
-            wait_timed(start_, buffered_->timestamp() - *first_, timeout_ms, batch_ms);
+        if (ready_)
+            wait_timed(start_, buffered_.timestamp() - *first_, timeout_ms, batch_ms);
         else if (eof_)
             std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
     }
     std::string label() const override { return "REPLAY (original timing)"; }
-    std::optional<Event> next() override {
+    std::optional<EventView> next() override {
         if (eof_)
             return {};
-        if (!buffered_) {
+        if (!ready_) {
             PacketHeader p{};
             file_.read(reinterpret_cast<char *>(&p), sizeof(p));
             if (file_.gcount() == 0 && file_.eof()) {
@@ -602,7 +611,7 @@ class Replay : public Source {
             if (!file_ || p.captured < sizeof(Header) || p.captured > 16 * 1024 * 1024 ||
                 p.original < p.captured)
                 throw std::runtime_error("Invalid or truncated pcap record");
-            Event e;
+            auto &e = buffered_;
             if (!file_.read(reinterpret_cast<char *>(&e.h), sizeof(Header)))
                 throw std::runtime_error("Truncated usbmon header");
             e.data.resize(p.captured - sizeof(Header));
@@ -610,15 +619,14 @@ class Replay : public Source {
                 throw std::runtime_error("Truncated USB payload");
             e.h.seconds = p.seconds;
             e.h.micros = p.micros;
-            buffered_ = std::move(e);
+            ready_ = true;
             if (!first_)
-                first_ = buffered_->timestamp();
+                first_ = buffered_.timestamp();
         }
-        if (buffered_->timestamp() - *first_ > std::chrono::duration<double>(Clock::now() - start_).count())
+        if (buffered_.timestamp() - *first_ > std::chrono::duration<double>(Clock::now() - start_).count())
             return {};
-        auto result = std::move(buffered_);
-        buffered_.reset();
-        return result;
+        ready_ = false;
+        return buffered_;
     }
 };
 class Demo : public Source {
@@ -626,20 +634,21 @@ class Demo : public Source {
     double next_{};
     uint64_t id_{};
     std::deque<Event> queue_;
+    Event current_;
 
   public:
     void wait(int timeout_ms, int batch_ms) override {
         wait_timed(start_, queue_.empty() ? next_ : queue_.front().timestamp(), timeout_ms, batch_ms);
     }
     std::string label() const override { return "DEMO - synthetic mouse / disk / DFU"; }
-    std::optional<Event> next() override {
+    std::optional<EventView> next() override {
         double now = std::chrono::duration<double>(Clock::now() - start_).count();
         if (!queue_.empty()) {
             if (queue_.front().timestamp() > now)
                 return {};
-            auto e = std::move(queue_.front());
+            current_ = std::move(queue_.front());
             queue_.pop_front();
-            return e;
+            return current_;
         }
         if (now < next_)
             return {};
@@ -707,7 +716,8 @@ class Demo : public Source {
             c.h.data_flag = 0;
         }
         queue_.push_back(std::move(c));
-        return s;
+        current_ = std::move(s);
+        return current_;
     }
 };
 } // namespace
@@ -781,12 +791,31 @@ void Recorder::bytes(const void *data, size_t size) {
         size -= written;
     }
 }
-void Recorder::write(const Event &e) {
+void Recorder::flush() {
+    auto count = used_;
+    used_ = 0; // Never retry a partially written packet after an I/O error.
+    if (count)
+        bytes(buffer_.data(), count);
+}
+void Recorder::append(const EventView &e) {
     PacketHeader p{uint32_t(e.h.seconds), uint32_t(e.h.micros), uint32_t(sizeof(Header) + e.data.size()),
                    uint32_t(sizeof(Header) + e.h.captured)};
     // len_cap is the original kernel capture length; pcap incl_len tracks our snaplen.
-    bytes(&p, sizeof(p));
-    bytes(&e.h, sizeof(e.h));
-    bytes(e.data.data(), e.data.size());
+    const size_t size = sizeof(p) + sizeof(e.h) + e.data.size();
+    if (size > buffer_.size() - used_)
+        flush();
+    if (size > buffer_.size()) {
+        // Preserve large snapshots without growing the batch buffer.
+        bytes(&p, sizeof(p));
+        bytes(&e.h, sizeof(e.h));
+        bytes(e.data.data(), e.data.size());
+        return;
+    }
+    auto at = buffer_.data() + used_;
+    std::memcpy(at, &p, sizeof(p));
+    std::memcpy(at + sizeof(p), &e.h, sizeof(e.h));
+    if (!e.data.empty())
+        std::memcpy(at + sizeof(p) + sizeof(e.h), e.data.data(), e.data.size());
+    used_ += size;
 }
 } // namespace busb

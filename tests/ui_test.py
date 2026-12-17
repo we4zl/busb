@@ -63,6 +63,27 @@ class Dashboard(unittest.TestCase):
             os.write(self.master, keys)
         self.assertIn(text, self.read(3, until=text))
 
+    def test_replay_error_preserves_complete_packets(self):
+        self.expect(b"DFU_")
+        os.write(self.master, b"q")
+        self.read(2)
+        self.assertEqual(self.app.wait(timeout=2), 0)
+        # Force all records into a single batch so the error occurs before
+        # the normal flush. The first record is a complete synthetic request.
+        original = self.trace.read_bytes()
+        size = struct.unpack_from("=I", original, 24 + 8)[0]
+        good = original[:24 + 16 + size]
+        damaged = self.trace.with_name("short.pcap")
+        damaged.write_bytes(good + b"short")
+        output = self.trace.with_name("complete.pcap")
+        result = subprocess.run(
+            [BUSB, "--replay", damaged, "--headless", "--record", output],
+            capture_output=True, timeout=5,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"truncated pcap record", result.stderr)
+        self.assertEqual(output.read_bytes(), good)
+
     def test_freeze_and_record(self):
         self.expect(b"overview")
         self.expect(b"DFU_")

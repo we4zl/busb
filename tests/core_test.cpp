@@ -122,8 +122,8 @@ void dfu_decoding() {
     m.ingest(c);
     CHECK(m.ports.at(d.port).dfu_status == "dfuDNBUSY OK poll=1193046ms");
     CHECK(m.transfers.back().dfu);
-    CHECK(decode_dfu_status({0, 0}).starts_with("short"));
-    CHECK(decode_dfu_status({7, 0, 0, 0, 10, 0}).find("errVERIFY") != std::string::npos);
+    CHECK(decode_dfu_status(std::array<uint8_t, 2>{0, 0}).starts_with("short"));
+    CHECK(decode_dfu_status(std::array<uint8_t, 6>{7, 0, 0, 0, 10, 0}).find("errVERIFY") != std::string::npos);
     s.h.setup = {0x21, 1, 42, 0, 2, 0, 0, 0};
     CHECK(decode_setup(s.h, &d).find("block=42 len=0 (manifest)") != std::string::npos);
 }
@@ -178,6 +178,39 @@ void correlation_and_retention() {
         m.sample(0.5);
     CHECK(m.total.in_history.size() == 180);
 }
+void slow_request_under_load() {
+    Model m;
+    auto board = device();
+    m.devices({board}, true);
+    auto firmware = submission(999999);
+    firmware.h.transfer = 2;
+    firmware.h.setup_flag = 0;
+    firmware.h.setup = {0x21, 1, 42, 0, 2, 0, 4, 0};
+    firmware.data = {1, 2, 3, 4};
+    m.ingest(firmware);
+    for (unsigned i = 0; i < 70000; ++i) {
+        auto e = submission(1 + i);
+        e.h.device = 8;
+        m.ingest(e);
+        m.ingest(completion(e));
+    }
+    CHECK(m.expired == 0 && m.pending() == 1);
+    CHECK(m.transfers.size() == 2000);
+    CHECK(m.transfers.back().id == 70000 && m.transfers.back().complete);
+    CHECK(m.transfers.newest(1999).id == 69001 && !m.transfers.newest(1999).complete);
+    m.devices({});
+    auto replacement = device(12);
+    m.devices({replacement});
+    auto reply = completion(firmware, 4);
+    reply.data.clear();
+    reply.h.seconds += 3;
+    m.ingest(reply);
+    const auto &last = m.transfers.back();
+    CHECK(last.dfu && last.port == board.port);
+    CHECK(last.description.find("block=42") != std::string::npos);
+    CHECK(std::ranges::equal(last.preview.bytes(), firmware.data));
+    CHECK(last.latency_ms >= 3000 && m.unpaired == 0 && m.pending() == 0);
+}
 void recent_latency_and_last_error() {
     Model m;
     auto stalled = submission();
@@ -222,7 +255,7 @@ void mass_storage_command() {
     m.ingest(s);
     m.ingest(completion(s, 31));
     CHECK(m.transfers.back().description == "READ(10) LBA 0x102030 × 64");
-    CHECK(m.transfers.back().bytes[0] == 'U');
+    CHECK(m.transfers.back().preview.bytes()[0] == 'U');
 }
 struct TempDir {
     std::filesystem::path path;
@@ -327,13 +360,14 @@ void pcap_roundtrip_and_validation() {
     e.h.captured = 4096;
     {
         Recorder r(path);
-        r.write(e);
+        r.append(e);
+        r.flush();
     }
     auto source = replay_source(path);
     auto read = source->next();
     CHECK(read.has_value());
     CHECK(read->h.id == e.h.id);
-    CHECK(read->data == e.data);
+    CHECK(std::ranges::equal(read->data, e.data));
     CHECK(read->h.captured == 4096);
     CHECK(!source->next());
     CHECK(source->finished());
@@ -364,6 +398,32 @@ void pcap_roundtrip_and_validation() {
     }
     CHECK(refused);
 }
+void recording_batch_boundaries() {
+    TempDir t;
+    auto path = (t.path / "batch.pcap").string();
+    // Empty, exactly one buffer with both headers, oversized and trailing packets.
+    constexpr size_t sizes[] = {0, 65456, 65457, 11, 128, 0};
+    {
+        Recorder recorder(path);
+        unsigned id = 0;
+        for (auto size : sizes) {
+            auto e = submission(++id);
+            e.data.assign(size, uint8_t(id));
+            e.h.captured = size;
+            recorder.append(e);
+        }
+        recorder.flush();
+    }
+    auto source = replay_source(path);
+    unsigned id = 0;
+    for (auto size : sizes) {
+        auto e = source->next();
+        ++id;
+        CHECK(e && e->h.id == id && e->data.size() == size);
+        CHECK(std::ranges::all_of(e->data, [id](auto value) { return value == id; }));
+    }
+    CHECK(!source->next() && source->finished());
+}
 void topology_notifications() {
     using namespace std::string_view_literals;
     CHECK(TopologyWatch::is_usb("add@/devices/board\0ACTION=add\0SUBSYSTEM=usb\0DEVTYPE=usb_device\0"sv));
@@ -376,9 +436,9 @@ void topology_notifications() {
 }
 void preview_formatting() {
     CHECK(hex_preview({}).empty());
-    CHECK(hex_preview({0, 10, 255}) == "00 0a ff");
-    CHECK(hex_preview({0, 10, 255}, 2) == "00 0a ...");
-    CHECK(hex_preview({0}, 0) == " ...");
+    CHECK(hex_preview(std::array<uint8_t, 3>{0, 10, 255}) == "00 0a ff");
+    CHECK(hex_preview(std::array<uint8_t, 3>{0, 10, 255}, 2) == "00 0a ...");
+    CHECK(hex_preview(std::array<uint8_t, 1>{0}, 0) == " ...");
 }
 void iso_preview_skips_descriptors() {
     Model m;
@@ -389,7 +449,7 @@ void iso_preview_skips_descriptors() {
     e.data.push_back(0xab);
     e.h.captured = e.data.size();
     m.ingest(e);
-    CHECK(hex_preview(m.transfers.back().bytes) == "ab");
+    CHECK(hex_preview(m.transfers.back().preview.bytes()) == "ab");
 }
 void bulk_counters_exceed_four_gibibytes() {
     Model m;
@@ -419,11 +479,13 @@ int main() {
         pcap_roundtrip_and_validation();
         preview_formatting();
         topology_notifications();
+        recording_batch_boundaries();
         iso_preview_skips_descriptors();
         bulk_counters_exceed_four_gibibytes();
+        slow_request_under_load();
         recent_latency_and_last_error();
         mass_storage_command();
-        std::cout << "13 core scenarios passed\n";
+        std::cout << "15 core scenarios passed\n";
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
         return 1;

@@ -127,8 +127,12 @@ formatted when displayed or searched. On a quiet bus the capture thread waits fo
 activity between sample deadlines.
 The log retains 2000 events and collapses repeated successful bulk, interrupt, and isochronous
 rows that share port, endpoint, direction, length, status, and description. Control transfers
-and errors stay expanded. Each port retains 128 events, and outstanding request correlation is
-bounded to 65536 requests/60 seconds.
+and errors stay expanded. Each port retains 128 events. The dashboard reuses history slots
+and keeps up to 32 preview bytes per row.
+
+busb tracks up to 65,536 outstanding requests for 60 seconds. Each callback releases its slot
+immediately. A burst of completed transfers on another device leaves slow firmware requests
+in the queue until they finish or reach a limit.
 The status line reports kernel drops (lifetime and the latest sample), callbacks without matching
 submissions, expired pending requests, and the latest connect/disconnect/re-enumeration event.
 Latency in the device panel is the latest 500 ms window. A port's last error clears once a later
@@ -179,6 +183,11 @@ traffic appear under `busN:ADDRESS`.
 ## Saved captures
 
 Recording uses classic pcap with LINKTYPE_USB_LINUX_MMAPPED (220), readable by Wireshark.
+The recorder groups packets into writes of up to 64 KiB and flushes them after each capture
+batch, before waiting for more input. Larger packets go directly to the file. The selected
+snapshot length still applies to every packet. Quit with `q` or Ctrl+C to finish the current
+batch. A forced kill can lose packets still in the buffer.
+
 Replay currently accepts native-endian, microsecond-resolution pcap files of that link type.
 Replay uses saved bus/address identities and never associates old traffic with today's devices.
 Pcap does not save sysfs names/port paths/DFU interface metadata: replay rows use `busN:ADDRESS`,

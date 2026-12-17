@@ -71,7 +71,7 @@ struct UiState {
 struct Frame {
     std::map<std::string, PortStats> ports;
     Counters total;
-    std::deque<Transfer> transfers;
+    TransferLog<2000> transfers;
     std::string lifecycle;
     uint64_t dropped{}, interval_dropped{}, unpaired{}, expired{};
     size_t pending{};
@@ -272,7 +272,7 @@ Batch consume(Source &source, Model &model, Recorder *recorder) {
         if (!event)
             return changed ? Batch::Drained : Batch::Idle;
         if (recorder)
-            recorder->write(*event);
+            recorder->append(*event);
         model.ingest(*event);
         changed = true;
     }
@@ -311,7 +311,17 @@ struct Engine {
         double seconds = std::chrono::duration<double>(now - sampled).count();
         if (seconds >= 0.5 && source.topology_changed())
             topology(model, options);
-        auto batch = consume(source, model, recorder);
+        Batch batch;
+        try {
+            batch = consume(source, model, recorder);
+        } catch (...) {
+            if (recorder)
+                recorder->flush();
+            throw;
+        }
+        // Write this batch before waiting for more input, even while frozen.
+        if (recorder)
+            recorder->flush();
         if (seconds >= 0.5) {
             model.sample(seconds);
             note_drops();
@@ -403,7 +413,7 @@ bool transfer_match(const Transfer &t, const Frame &model, const UiState &ui) {
         if (it != model.ports.end())
             name = it->second.device.name + " " + it->second.device.vendor + ":" + it->second.device.product +
                    " " + it->second.device.class_summary;
-        if (!query_in(t.port + " " + name + " " + t.description + " " + t.kind + " " + hex_preview(t.bytes) + " ep" +
+        if (!query_in(t.port + " " + name + " " + t.description + " " + t.kind + " " + hex_preview(t.preview.bytes()) + " ep" +
                           std::to_string(t.endpoint) + " " + status_name(t.status),
                       lower_copy(ui.query)))
             return false;
@@ -421,8 +431,8 @@ bool mergeable(const Transfer &a, const Transfer &b) {
 std::vector<LogRow> coalesce(const Frame &model, const UiState &ui) {
     std::vector<LogRow> rows;
     std::set<std::pair<int, uint64_t>> completed;
-    for (auto it = model.transfers.rbegin(); it != model.transfers.rend(); ++it) {
-        const auto &t = *it;
+    for (size_t i = 0; i < model.transfers.size(); ++i) {
+        const auto &t = model.transfers.newest(i);
         auto id = std::make_pair(t.bus, t.id);
         if (t.complete)
             completed.insert(id);
@@ -898,8 +908,8 @@ void draw_log(int y, int x, int h, int w, const std::vector<LogRow> &rows, const
         put(line, latency_x, t.latency_ms < 0 ? "—" : fixed(t.latency_ms) + "ms", color_of(7), compact ? 8 : 9);
         if (detail_x < x + w - 4) {
             std::string detail = t.description;
-            if (ui.hex && !t.bytes.empty())
-                detail += (detail.empty() ? "" : "  │  ") + hex_preview(t.bytes);
+            if (ui.hex && !t.preview.bytes().empty())
+                detail += (detail.empty() ? "" : "  │  ") + hex_preview(t.preview.bytes());
             put(line, detail_x, detail, color_of(t.dfu ? 5 : 7), x + w - detail_x - 2);
         }
     }
@@ -937,14 +947,15 @@ void draw_detail(int y, int x, int h, int w, const LogRow *row, bool demo) {
         line(setup.str(), 7);
     }
     int per = room >= 68 ? 16 : 8;
-    for (size_t offset = 0; offset < t.bytes.size() && row_y <= limit; offset += size_t(per)) {
+    auto bytes = t.preview.bytes();
+    for (size_t offset = 0; offset < bytes.size() && row_y <= limit; offset += size_t(per)) {
         std::ostringstream hex;
         std::string ascii;
         hex << std::hex << std::setfill('0');
         for (int i = 0; i < per; ++i) {
-            if (offset + size_t(i) >= t.bytes.size())
+            if (offset + size_t(i) >= bytes.size())
                 break;
-            unsigned byte = t.bytes[offset + size_t(i)];
+            unsigned byte = bytes[offset + size_t(i)];
             if (i)
                 hex << ' ';
             hex << std::setw(2) << byte;
@@ -952,7 +963,7 @@ void draw_detail(int y, int x, int h, int w, const LogRow *row, bool demo) {
         }
         line(hex.str() + "  " + ascii, 7);
     }
-    if (t.bytes.empty() && row_y <= limit)
+    if (bytes.empty() && row_y <= limit)
         line("No captured payload.", 7);
 }
 void draw_help(int height, int width) {
