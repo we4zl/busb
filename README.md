@@ -37,15 +37,19 @@ sudo apt update
 sudo apt install build-essential git pkg-config libncurses-dev
 ```
 
-Build, check, and install system-wide:
+Build and install system-wide:
 
 ```sh
-make -j"$(nproc)"
-make test
-sudo make install PREFIX=/usr/local
+./install.sh
 ```
 
-This installs `/usr/local/bin/busb`. To try it without installing, replace `busb` with
+The installer builds busb and installs it as `/usr/local/bin/busb`, using sudo when needed.
+It can be run from any directory and reports if `/usr/local/bin` needs to be added to PATH.
+Install the build dependencies above first.
+
+To build and check manually, run `make -j"$(nproc)"` and `make test`, then
+`sudo make install PREFIX=/usr/local` to install system-wide.
+To try it without installing, replace `busb` with
 `./build/busb` in the examples below. For a user-local installation, use `make install`
 and make sure `~/.local/bin` is on your PATH.
 
